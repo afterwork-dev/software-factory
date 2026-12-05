@@ -116,7 +116,7 @@ class Plans(Sandbox):
             "self dependency": "## Items\n- [ ] 1. A\n  Depends on: 1\n",
             "numbering": "## Items\n- [ ] 1. A\n  Depends on: none\n- [ ] 3. B\n  Depends on: 1\n",
             "missing depends": "## Items\n- [ ] 1. A\n  Details.\n",
-            "stray line": "## Items\nSome prose.\n- [ ] 1. A\n  Depends on: none\n",
+            "stray line": "## Items\n- [ ] 1. A\n  Depends on: none\nUnindented prose.\n",
         }
         for name, text in bad.items():
             with self.subTest(name), self.assertRaises(FactoryError):

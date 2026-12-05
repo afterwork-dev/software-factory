@@ -39,7 +39,7 @@ def _parse_items(text: str) -> List[dict]:
             items.append(current)
         elif current is not None and (line.startswith("  ") or not line.strip()):
             current["body"].append(line[2:] if line.startswith("  ") else "")
-        elif line.strip():
+        elif line.strip() and items:  # an introductory sentence before the first item is fine
             raise FactoryError(f"plan.md `## Items` has a line that isn't part of an item: {line.strip()[:80]!r}")
     for item in items:
         body = item["body"]
