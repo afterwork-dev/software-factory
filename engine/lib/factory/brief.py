@@ -176,6 +176,9 @@ def intake_brief(job: Job) -> Path:
     b = Brief(job, "intake", job.file("intake.md"))
     b.add("Paths", paths_section(job, job.file("intake.md"), shell=False))
     b.add("The request", request_section(job))
+    plan = plan_section(job)
+    if plan:
+        b.add("Part of an approved plan", plan)
     replies = replies_section(job)
     if replies:
         earlier = sorted(job.dir.glob("intake-*.md"))
@@ -188,6 +191,22 @@ def intake_brief(job: Job) -> Path:
     surfaces = job.profile.config["surfaces"]
     b.add("Surfaces you can flag", "\n".join(f"- `{name}`: {entry['about']}" for name, entry in surfaces.items()))
     return b.write()
+
+
+def plan_section(job: Job) -> str:
+    """For a job made from a plan's backlog item: the plan's size is agreed, so intake doesn't cut it."""
+    plan = job.data.get("plan")
+    if not plan:
+        return ""
+    plan_md = job.profile.dir / "plans" / plan["id"] / "plan.md"
+    deps = ", ".join(str(d) for d in plan.get("depends") or []) or "none"
+    where = f"The plan is {_md(plan_md)}; read it for context. " if plan_md.is_file() else ""
+    return (f"This request is item {plan['item']} of plan `{plan['id']}`, which a person approved before it was "
+            f"split into backlog items. {where}The items it depends on ({deps}) are delivered and in the base "
+            "branch. The plan already set this item's size, so don't cut it down: write `RESCOPED: no` and scope "
+            "the whole item. If it can't be built as planned (too big for one reviewable change, contradicts the "
+            "code, needs a decision only the requester can make), use NEEDS-INFO and say why, so a person can fix "
+            "the plan; a rescoped plan item is sent to a person.")
 
 
 def spec_brief(job: Job) -> Path:

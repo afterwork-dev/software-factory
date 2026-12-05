@@ -130,6 +130,58 @@ permission prompts in the default mode. Pass a mode after `--` if you prefer.
 Whatever the mode, the session's deny rules stop agents from editing the engine,
 any profile's config, checks or notes, and any `job.json`.
 
+### Items from an approved plan
+
+When a person approves a plan, a script (not an agent) appends its items to
+`backlog.md` under a `## Plan <id>: <title>` heading. Each item carries its
+plan id, item number and dependencies as indented lines:
+
+```markdown
+- [ ] Add multiply
+  plan: 001-calculator-basics
+  item: 2
+  depends: 1
+  Return a * b.
+```
+
+`--next` takes the first unchecked item that is ready, so an item waits until
+every item it depends on was delivered **and is in the base branch** (merged
+locally, or its pull request merged on GitHub, squash merges included). Later
+items that don't wait can go first. When nothing is ready, `run --next` says
+what each item waits for, and so does `bin/factory queue`. The job records its
+plan and item, and intake is told the plan already set the item's size: a plan
+item that intake cuts down goes to a person instead of being built smaller.
+
+### Work through the backlog until something needs you
+
+```bash
+bin/factory run --project myapp --until-empty                    # every unchecked item
+bin/factory run --project myapp --until-empty --plan 001-billing # only one plan's items
+bin/factory run --project myapp --until-empty --max-jobs 3 -- --permission-mode acceptEdits
+```
+
+`--until-empty` runs the same job sessions one after another, each a
+non-interactive `claude -p` session that ends when its job stops or is done.
+After each one the script, not a model, looks at the job:
+
+- **delivered**: it takes the next ready item (in plan order, skipping items
+  whose dependencies aren't delivered and merged into the base branch yet);
+- **needs-info, needs-human, rejected or abandoned**: it stops and tells you
+  what the job needs. Deal with it, then run the same command again;
+- **still in progress** (the session ended early): it resumes the job, up to
+  three sessions, and stops at once if a session moved nothing.
+
+It also stops, with exit code 0, when no unchecked items are left or none is
+ready, and lists what each blocked item waits on. With `handoff` or
+`github-pr` delivery a dependent item waits until you merge its dependency,
+so the loop goes furthest with `local-merge`. A job that is already running
+is resumed first. Non-interactive sessions can't ask for permission, so pass
+the permission mode the builder needs after `--`.
+
+`bin/factory status` shows each plan's progress above its jobs, item by item:
+delivered, running, waiting for you, ready, or blocked and why. Complete
+plans are listed with `--all`.
+
 ## What the factory settles on its own
 
 It is built to run without you, so agents settle what an engineer on the
