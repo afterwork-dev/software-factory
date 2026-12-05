@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import brief as briefs
-from . import dashboard, human, profile as profiles, verify as verifier
+from . import dashboard, human, loop, profile as profiles, verify as verifier
+from .progress import format_plan, plan_progress
 from .gate import gate, summary_line
 from .jobs import (ACTIVE, CLOSED, PARKED, Job, active_jobs, create, create_next, find, jobs_of,
                    blocked_reason, parse_backlog, split_request)
@@ -55,13 +56,17 @@ def session_settings(mode: str) -> str:
     return json.dumps(settings)
 
 
-def launch(prompt: str, mode: str, extra_dirs: List[Path], claude_args: List[str], print_only: bool) -> int:
+def claude_command(prompt: str, mode: str, extra_dirs: List[Path], claude_args: List[str]) -> List[str]:
     cmd = [claude_bin(), "--plugin-dir", str(ENGINE), "--settings", session_settings(mode)]
     for d in extra_dirs:
         if not is_relative_to(d, ROOT):
             cmd += ["--add-dir", str(d)]
     # `--` ends option parsing. Without it a variadic option such as --add-dir swallows the prompt.
-    cmd += claude_args + ["--", prompt]
+    return cmd + claude_args + ["--", prompt]
+
+
+def launch(prompt: str, mode: str, extra_dirs: List[Path], claude_args: List[str], print_only: bool) -> int:
+    cmd = claude_command(prompt, mode, extra_dirs, claude_args)
     if print_only:
         print(shlex.join(cmd))
         return 0
@@ -81,7 +86,33 @@ def _job(args) -> Job:
     return find(args.job, getattr(args, "project", None))
 
 
+def run_prompt(profile: profiles.Profile, job: Job) -> str:
+    return f"{PLUGIN_SKILL}run --project {profile.name} --job {job.id}"
+
+
+def cmd_run_until_empty(args) -> int:
+    if args.job or args.file or args.stdin or args.request:
+        raise FactoryError("--until-empty takes its work from the backlog; it can't be combined with a request, "
+                           "--file, --stdin or --job")
+    if args.print_command:
+        raise FactoryError("--until-empty starts one session per job, so there is no single command to print")
+    if args.max_jobs is not None and args.max_jobs < 1:
+        raise FactoryError("--max-jobs must be 1 or more")
+    claude_bin()  # fail before claiming a backlog item, not after
+    profile = _profile(args)
+    extra = [projects_dir(), profile.worktree_root]
+    # -p: each session ends when its job stops or is done, so the loop can look at the job and go on.
+    runner = loop.session_runner(
+        lambda job: claude_command(run_prompt(profile, job), "run", extra, ["-p"] + args.claude_args), ROOT)
+    return loop.until_empty(profile, runner, plan=args.plan, max_jobs=args.max_jobs,
+                            say=lambda text: print(text, flush=True))
+
+
 def cmd_run(args) -> int:
+    if args.until_empty:
+        return cmd_run_until_empty(args)
+    if args.plan or args.max_jobs is not None:
+        raise FactoryError("--plan and --max-jobs only apply with --until-empty")
     if args.job and not (args.project or args.repo):
         job = find(args.job)  # a job id is enough; it names its own profile
         profile = job.profile
@@ -111,7 +142,7 @@ def cmd_run(args) -> int:
         print(action.get("tell_user") or action["summary"])
         return 0
     extra = [projects_dir(), profile.worktree_root]
-    return launch(f"{PLUGIN_SKILL}run --project {profile.name} --job {job.id}", "run", extra,
+    return launch(run_prompt(profile, job), "run", extra,
                   args.claude_args, args.print_command)
 
 
@@ -220,6 +251,9 @@ def cmd_status(args) -> int:
         print("no profiles yet: bin/factory add-project <name> --repo <path>")
     for profile in chosen:
         print(f"{profile.name}  ({profile.repo_path}, base {profile.config['base_branch']})")
+        for entry in plan_progress(profile):
+            if args.all or not entry["complete"]:
+                print("\n".join(format_plan(entry)))
         jobs = jobs_of(profile)
         if not args.all:
             jobs = [j for j in jobs if j.stage not in CLOSED] or jobs[-5:]
@@ -248,7 +282,8 @@ def cmd_queue(args) -> int:
     if running:
         print(f"next: bin/factory run --project {profile.name} --job {running[0].id}")
     elif len(waiting) < len(pending):
-        print(f"next: bin/factory run --project {profile.name} --next")
+        print(f"next: bin/factory run --project {profile.name} --next "
+              f"(add --until-empty to keep going until something needs you)")
     elif pending:
         print("next: nothing is ready; every unchecked item waits for a dependency")
     return 0
@@ -342,6 +377,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--file", help="read the request from a file (first line is the title)")
     sp.add_argument("--stdin", action="store_true", help="read the request from stdin")
     sp.add_argument("--job", help="resume this job")
+    sp.add_argument("--until-empty", action="store_true",
+                    help="build backlog items one job after another (non-interactive sessions) until one needs "
+                         "you or none is ready")
+    sp.add_argument("--plan", help="with --until-empty: only items of this plan")
+    sp.add_argument("--max-jobs", type=int, help="with --until-empty: stop after this many delivered jobs")
     sp.add_argument("--print-command", action="store_true", help="print the claude command instead of running it")
 
     sp = add("add-project", cmd_add_project, "Create a profile for a repo, then tailor it in Claude Code", where=False)
@@ -356,9 +396,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-checks", action="store_true", help="skip running checks.sh")
     sp.add_argument("--engine-only", action="store_true")
 
-    sp = add("status", cmd_status, "List jobs", where=False)
+    sp = add("status", cmd_status, "List plans' progress and jobs", where=False)
     sp.add_argument("--project", "-p")
-    sp.add_argument("--all", action="store_true", help="include finished jobs")
+    sp.add_argument("--all", action="store_true", help="include finished jobs and complete plans")
 
     add("queue", cmd_queue, "Show the running job, jobs waiting for you, and the backlog")
 
