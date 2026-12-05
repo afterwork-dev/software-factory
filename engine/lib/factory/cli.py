@@ -14,7 +14,8 @@ from typing import List, Optional
 from . import brief as briefs
 from . import dashboard, human, profile as profiles, verify as verifier
 from .gate import gate, summary_line
-from .jobs import ACTIVE, CLOSED, PARKED, Job, active_jobs, create, create_next, find, jobs_of, parse_backlog, split_request
+from .jobs import (ACTIVE, CLOSED, PARKED, Job, active_jobs, create, create_next, find, jobs_of,
+                   blocked_reason, parse_backlog, split_request)
 from .delivery import deliver
 from .route import route
 from .step import step
@@ -233,17 +234,23 @@ def cmd_queue(args) -> int:
     profile = _profile(args)
     running = active_jobs(profile)
     parked = [j for j in jobs_of(profile) if j.stage in PARKED]
-    pending = [i for i in parse_backlog(profile) if not i["done"]]
+    items = parse_backlog(profile)
+    pending = [i for i in items if not i["done"]]
+    waiting = {i["line"]: why for i in pending if (why := blocked_reason(profile, i, items))}
     print(f"{profile.name}: running {', '.join(f'{j.id} ({j.stage})' for j in running) or 'nothing'}")
     for j in parked:
         print(f"  waiting for you: {j.id} ({j.stage})")
     print(f"  backlog: {len(pending)} unchecked item(s) in {profile.backlog}")
     for item in pending[:10]:
-        print(f"    - {item['title']}")
+        tag = f" [plan {item['plan']} #{item['item']}]" if item["plan"] else ""
+        why = waiting.get(item["line"])
+        print(f"    - {item['title']}{tag}" + (f" (blocked: {why})" if why else ""))
     if running:
         print(f"next: bin/factory run --project {profile.name} --job {running[0].id}")
-    elif pending:
+    elif len(waiting) < len(pending):
         print(f"next: bin/factory run --project {profile.name} --next")
+    elif pending:
+        print("next: nothing is ready; every unchecked item waits for a dependency")
     return 0
 
 

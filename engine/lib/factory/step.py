@@ -191,6 +191,11 @@ def _intake(job: Job) -> dict:
         [s.strip().lower() for s in raw_surfaces.split(",") if s.strip()]
     job.data["intake"] = {"decision": decision, "risk": risk, "surfaces": surfaces,
                           "rescoped": fields.get("RESCOPED", "").lower() == "yes"}
+    plan = job.data.get("plan")
+    if decision == "ACCEPT" and plan and job.data["intake"]["rescoped"]:
+        return _park(job, f"intake cut down item {plan['item']} of approved plan {plan['id']} (RESCOPED: yes). The "
+                          "plan set its size; change the plan, or retry intake, or abandon the job",
+                     retry="intake", files=["intake.md"])
     if decision == "ACCEPT":
         try:
             job.data["agents"] = route(job.profile, risk, surfaces)

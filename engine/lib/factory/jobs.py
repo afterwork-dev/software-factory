@@ -7,6 +7,7 @@ markdown file each, and `step` reads those files to move the job along.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -195,22 +196,49 @@ def split_request(text: str) -> Tuple[str, str]:
 # ---------------------------------------------------------------- backlog
 
 ITEM_RE = re.compile(r"^- \[( |x|X)\] (.+)$")
+CLAIMED_RE = re.compile(r"\s→\s(\d{3}-[a-z0-9-]+)$")
+META_RE = re.compile(r"^(plan|item|depends):\s*(.*)$")
+
+
+class NothingReady(FactoryError):
+    """The backlog has unchecked items, but every one waits on a dependency."""
+
+
+def _parse_meta(item: dict) -> None:
+    """Leading `plan:`, `item:` and `depends:` lines of an item from a plan; the rest is its details."""
+    meta, body = {}, list(item["body"])
+    while body and (m := META_RE.match(body[0].strip())) and m.group(1) not in meta:
+        meta[m.group(1)] = m.group(2).strip()
+        body.pop(0)
+    item["body"] = body
+    item["plan"] = meta.get("plan") or None
+    item["item"] = int(meta["item"]) if meta.get("item", "").isdigit() else None
+    deps = meta.get("depends", "")
+    item["depends"] = [] if deps.lower() in ("", "none") else \
+        [int(d) for d in re.split(r"[,\s]+", deps) if d.isdigit()]
+    if not item["plan"]:
+        item["item"], item["depends"] = None, []
 
 
 def parse_backlog(profile: Profile) -> List[dict]:
+    """Backlog items in file order: line, done, title, body, job (once claimed), plan, item, depends."""
     if not profile.backlog.is_file():
         return []
     items, current = [], None
     for n, line in enumerate(profile.backlog.read_text().splitlines()):
         m = ITEM_RE.match(line)
         if m:
-            current = {"line": n, "done": m.group(1) != " ", "title": m.group(2).strip(), "body": []}
+            title = m.group(2).strip()
+            claimed = CLAIMED_RE.search(title) if m.group(1) != " " else None
+            current = {"line": n, "done": m.group(1) != " ", "title": title, "body": [],
+                       "job": claimed.group(1) if claimed else None}
             items.append(current)
         elif current is not None and (line.startswith("  ") or not line.strip()):
             current["body"].append(line[2:] if line.startswith("  ") else "")
         else:
             current = None
     for item in items:
+        _parse_meta(item)
         item["body"] = "\n".join(item["body"]).strip()
     return items
 
@@ -219,6 +247,80 @@ def mark_backlog(profile: Profile, line_no: int, title: str, job_id: str) -> Non
     lines = profile.backlog.read_text().splitlines(keepends=True)
     lines[line_no] = f"- [x] {title} → {job_id}\n"
     write_text(profile.backlog, "".join(lines))
+
+
+def landed(job: "Job") -> bool:
+    """Delivered and in the base branch, so work built on base next will contain it.
+
+    local-merge lands at delivery. handoff and github-pr leave a branch a person
+    still has to merge: an ancestor check finds plain merges and fast-forwards,
+    and for a pull request GitHub's merged state finds squash merges too.
+    """
+    if job.stage != "delivered":
+        return False
+    record = job.data.get("delivery") or {}
+    if record.get("merged_at"):
+        return True
+    repo, base = job.profile.repo_path, job.base_branch
+    commit = record.get("commit")
+    if commit and run(["git", "merge-base", "--is-ancestor", commit, f"refs/heads/{base}"], cwd=repo,
+                      check=False).returncode == 0:
+        return True
+    url = record.get("pr_url")
+    if url and shutil.which("gh"):
+        env = dict(os.environ, GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
+        try:
+            res = run(["gh", "pr", "view", url, "--json", "mergedAt"], cwd=repo, check=False, timeout=30, env=env)
+        except subprocess.TimeoutExpired:
+            return False
+        try:
+            merged_at = (json.loads(res.stdout) or {}).get("mergedAt") if res.returncode == 0 else None
+        except (ValueError, AttributeError):
+            merged_at = None
+        if merged_at:
+            record["merged_at"] = merged_at
+            job.data["delivery"] = record
+            job.save()
+            job.event(f"pull request {url} merged at {merged_at}")
+            return True
+    return False
+
+
+def blocked_reason(profile: Profile, item: dict, items: List[dict]) -> Optional[str]:
+    """Why an item from a plan can't start yet, or None when every item it depends on has landed."""
+    for dep in item["depends"]:
+        found = [i for i in items if i["plan"] == item["plan"] and i["item"] == dep]
+        if not found:
+            return f"item {dep} of plan {item['plan']} isn't in the backlog"
+        d = found[0]
+        if not d["done"]:
+            return f"waits for item {dep} ({d['title']})"
+        if not d["job"]:
+            return f"waits for item {dep}, which is checked off without a job"
+        try:
+            job = load_job(profile, d["job"])
+        except FactoryError:
+            return f"waits for item {dep}: its job {d['job']} doesn't exist"
+        if job.stage != "delivered":
+            return f"waits for item {dep}: job {job.id} is {job.stage}"
+        if not landed(job):
+            return (f"waits for item {dep}: job {job.id} was delivered but isn't in {job.base_branch} yet; "
+                    "merge it first")
+    return None
+
+
+def next_ready(profile: Profile, plan: Optional[str] = None) -> Tuple[Optional[dict], List[Tuple[dict, str]]]:
+    """The first unchecked item whose dependencies have landed, and the blocked items before it."""
+    items = parse_backlog(profile)
+    blocked = []
+    for item in items:
+        if item["done"] or (plan and item["plan"] != plan):
+            continue
+        reason = blocked_reason(profile, item, items)
+        if reason is None:
+            return item, blocked
+        blocked.append((item, reason))
+    return None, blocked
 
 
 # ---------------------------------------------------------------- create
@@ -230,13 +332,27 @@ def create(profile: Profile, title: str, body: str = "", source: str = "argument
     return job
 
 
-def create_next(profile: Profile) -> Job:
+def create_next(profile: Profile, plan: Optional[str] = None) -> Job:
+    """A job for the first backlog item that is ready; items from a plan wait for their dependencies."""
     with locked(profile.lock):
-        pending = [i for i in parse_backlog(profile) if not i["done"]]
-        if not pending:
-            raise FactoryError(f"the backlog has no unchecked items ({profile.backlog})")
-        item = pending[0]
-        job = _create_locked(profile, clean_title(item["title"]), item["body"], f"backlog line {item['line'] + 1}")
+        sync_line = None
+        if profile.config["pull_base"] and not active_jobs(profile):
+            sync_line = sync_base(profile)  # before choosing: a dependency merged upstream counts
+            print(f"factory: {sync_line}", file=sys.stderr)
+        item, blocked = next_ready(profile, plan)
+        if item is None:
+            where = f"plan {plan} in {profile.backlog}" if plan else str(profile.backlog)
+            if not blocked:
+                raise FactoryError(f"the backlog has no unchecked items ({where})")
+            raise NothingReady(f"no backlog item is ready ({where}):\n- "
+                               + "\n- ".join(f"{i['title']}: {why}" for i, why in blocked))
+        source = f"backlog line {item['line'] + 1}"
+        plan_ref = None
+        if item["plan"]:
+            plan_ref = {"id": item["plan"], "item": item["item"], "depends": item["depends"]}
+            source += f", item {item['item']} of plan {item['plan']}"
+        job = _create_locked(profile, clean_title(item["title"]), item["body"], source,
+                             plan=plan_ref, sync_line=sync_line)
         mark_backlog(profile, item["line"], item["title"], job.id)
     setup(job)
     return job
@@ -287,7 +403,8 @@ def sync_base(profile: Profile) -> str:
     return f"base {base} fast-forwarded {old[:12]} -> {new[:12]} from origin"
 
 
-def _create_locked(profile: Profile, title: str, body: str, source: str) -> Job:
+def _create_locked(profile: Profile, title: str, body: str, source: str, plan: Optional[dict] = None,
+                   sync_line: Optional[str] = None) -> Job:
     errors = profiles.validate(profile)
     if errors:
         raise FactoryError(f"profile {profile.name} has problems; run `bin/factory verify --project {profile.name}`:\n- "
@@ -304,8 +421,7 @@ def _create_locked(profile: Profile, title: str, body: str, source: str) -> Job:
     base = cfg["base_branch"]
     if not profiles.base_branch_exists(profile):
         raise FactoryError(f"base branch {base!r} doesn't exist in {repo}")
-    sync_line = None
-    if cfg["pull_base"]:
+    if cfg["pull_base"] and sync_line is None:
         sync_line = sync_base(profile)
         print(f"factory: {sync_line}", file=sys.stderr)
     base_commit = profiles.head_of(profile)
@@ -333,6 +449,7 @@ def _create_locked(profile: Profile, title: str, body: str, source: str) -> Job:
         "project": profile.name,
         "title": title,
         "source": source,
+        "plan": plan,
         "stage": "intake",
         "round": 0,
         "round_limit": cfg["max_rounds"],

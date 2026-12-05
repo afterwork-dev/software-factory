@@ -45,6 +45,14 @@ disturb. Then choose:
 - **REJECT**: it doesn't belong in this project, would cause harm, already
   exists, or can't be done here. Say why plainly.
 
+## Items from an approved plan
+
+When the brief has a "Part of an approved plan" section, a person already
+agreed this item's size when they approved the plan. Don't cut it: write
+`RESCOPED: no` and scope the whole item. If it really can't be built as one
+change, use NEEDS-INFO and explain, so the plan can be fixed. The factory
+sends a rescoped plan item to a person instead of building it.
+
 ## Rate it
 
 Risk is how bad a bug in this change would be:

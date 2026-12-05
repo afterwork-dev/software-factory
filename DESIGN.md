@@ -333,6 +333,28 @@ forced, and the worktree removed only once delivery succeeded.
 A method that pushes or merges must only ever be switched on by a profile,
 never by default, and must keep the `checked_head()` rule.
 
+## Plans in the backlog
+
+`plan_split.split(plan)` runs when a person approves a plan. It refuses unless
+the plan is approved by a person and `plan.md` still hashes to what was
+approved, refuses a plan that is already in the backlog, validates the items
+(numbered 1…n, dependencies only on earlier items) and appends them, tagged
+`plan:`, `item:` and `depends:`, to `backlog.md`. Only the leading metadata
+lines count, once each, so an item's details can't retag it.
+
+`jobs.next_ready` decides what `--next` builds: the first unchecked item whose
+dependencies landed. A dependency lands when its backlog line is checked off
+with a job, that job is `delivered`, and its delivered commit is in the base
+branch, or for `github-pr` GitHub reports the pull request merged (cached on
+the job as `delivery.merged_at`). `handoff` and `github-pr` delivery leave the
+merge to a person, so an item built on top of an unmerged one would start from
+a base without it. The base branch is synced from `origin` before choosing.
+
+A job from a plan item records `plan: {id, item, depends}` in `job.json`.
+Intake's brief says the plan set the item's size; `step` parks an ACCEPT with
+`RESCOPED: yes` for a person, because a silently shrunk item would leave the
+plan's later items building on work that was never done.
+
 ## People and agents
 
 `approve`, `abandon` and `trust` need a person: they refuse unless stdin and
